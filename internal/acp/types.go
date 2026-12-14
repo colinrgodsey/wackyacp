@@ -129,7 +129,7 @@ type PermissionRequestParams struct {
 // ToolCallInfo decodes the toolCall object carried in an incoming
 // session/request_permission call. Spec fields (ACP v1 ToolCall, camelCase):
 // toolCallId, title, name, kind, rawInput. The harness-dialect aliases
-// (toolName, input, args, arguments) are sent by claude-acp and wackyagy
+// (toolName, input, args, arguments) are sent by claude-acp and the agy harness
 // builds instead of rawInput; they must stay decodable, so they are kept as
 // wire-compatible fallbacks - dropping one is a bridge break, not a cleanup.
 type ToolCallInfo struct {

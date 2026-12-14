@@ -320,7 +320,7 @@ func (s *Server) handleModelCommand(ctx context.Context, targetModel string, isQ
 }
 
 // AsideQuestion implements agentv1.AgentServiceServer. ACP bridged harnesses (agy via
-// wackyagy, claude via wackyacp) CANNOT support aside with parity: a fresh harness session
+// the agy harness, claude via wackyacp) CANNOT support aside with parity: a fresh harness session
 // starts with empty accumulated context - it is NOT a fork of the agent's live session, so
 // an aside would answer without the very context it exists to query. The RPC stays declared
 // in the proto contract so callers get a structured, explicit error (rather than an

@@ -12,7 +12,7 @@ import (
 )
 
 // rawToolUpdate captures fields from ACP session/update tool notifications
-// (both tool_call and tool_call_update variants from claude-acp and wackyagy).
+// (both tool_call and tool_call_update variants from claude-acp and the agy harness wackyagy).
 type rawToolUpdate struct {
 	SessionUpdate string          `json:"sessionUpdate"`
 	ToolCallID    string          `json:"toolCallId"`

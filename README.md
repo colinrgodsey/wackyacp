@@ -7,7 +7,7 @@ This is the local-flavor instance of wackypub's bridge abstraction (D116 REMOTE_
 ## Binaries
 
 - **`wackyacp`** — generic bridge. Takes any ACP-speaking harness command plus an agent folder, holds `acp-session.json` / `acp-session.lock` there, serves D112 on stdio. (D117.)
-- **`wackyagy`** — purpose-built bridge exposing Google's Antigravity CLI (`agy`) as an ACP agent over newline-delimited JSON-RPC 2.0 on stdin/stdout. Polls agy's conversation store for live deltas; persists bridge state under `~/.wackyacp/agy-acp`.
+- **agy via the generic bridge** — the Antigravity CLI speaks ACP directly, so no dedicated bridge exists: an ACP agent over newline-delimited JSON-RPC 2.0 on stdin/stdout. Polls agy's conversation store for live deltas; persists bridge state under `~/.wackyacp/agy-acp`.
 
 ## Architecture
 
@@ -24,7 +24,7 @@ wackypub dispatch ──D112 proto / stdio──▶ wackyacp ──ACP / stdio�
 - `internal/session` — file-driven session persistence. `acp-session.json` holds `{sessionId, agent_folder, createdAt}` (atomic tmp+rename writes, `0600`); `acp-session.lock` is an exclusive flock taken *before* reading state or spawning the harness and held through the whole turn. Saved sessions carry an ownership assertion: a session recorded for another folder is refused, never reused (cross-agent leak prevention).
 - `internal/harness` — harness subprocess lifecycle: `LookPath` resolution at startup (fail fast on misconfiguration), per-turn spawn with process-group isolation (`Setsid`), negative-PID group kill on cancel/EOF so multi-process trees (`npx → node → server`) can't orphan grandchildren.
 - `internal/d112` — D112 gRPC service served on stdio. Read-only + turn-generation surface for v1; write methods (`AddMedia`, `StripSignatures`, `CompactSession`) return `codes.Unimplemented` until a real remote-write requirement lands. ACP `usage_update` notifications accumulate into end-of-turn `TurnUsage`.
-- `internal/agy` — the wackyagy bridge core (conversation polling, delta streaming, quota/rate-limit sniffing).
+- `internal/harness` — the harness command plumbing used by --harness-cmduota/rate-limit sniffing).
 - `testdata/acpshimbin/` — scripted ACP-over-stdio fixture server (`resume-ok`, `fail-resume`, `emit-usage`, `hang-on-permission`) so tests never need a real harness.
 
 Explicit non-goals (D117): no CWD-based agent-folder fallback (`--agent-folder` must be absolute), no persistent harness subprocess (no daemon, no TTL — cold resume per turn), no ACP imports in wackypub's module graph, no hand-copied D112 proto (single source via `replace` directive; splitting `agentv1` out has named triggers). Auth for local bridging is a documented non-issue (same user, same machine, pipes aren't network-reachable).
@@ -33,7 +33,7 @@ Explicit non-goals (D117): no CWD-based agent-folder fallback (`--agent-folder` 
 
 ```bash
 go build -o bin/wackyacp ./cmd/wackyacp
-go build -o bin/wackyagy ./cmd/wackyagy
+go build -o bin/wackyacp ./cmd/wackyacp
 ```
 
 Requires Go 1.25.7+. The `replace` directive in `go.mod` points at a local wackypub checkout for the D112 generated types.
@@ -54,7 +54,7 @@ claude-review: wackyacp --harness-cmd=npx --harness-args='-y @agentclientprotoco
 
 Per-turn flow: acquire `acp-session.lock` → read/verify session file → spawn harness (process-group isolated) → ACP `initialize` → resume/load/new → serve D112 on stdio until stdin EOF → release lock, reap child. Delete `acp-session.json` to reset an agent, exactly like deleting `session.jsonl` resets a native one.
 
-`wackyagy` flags and defaults are documented by `wackyagy --help`. Diagnostics go to stderr; protocol messages only on stdout.
+`wackyacp` flags and defaults are documented by `wackyacp --help`. Diagnostics go to stderr; protocol messages only on stdout.
 
 ## CLI surface
 
@@ -67,7 +67,7 @@ behavioral contracts the help text cannot convey.
 wackyacp --help                 # bridge dispatch mode (harness + claude-sdk driver flags)
 wackyacp serve --help           # serve mode: stdio, TCP, and --remote dial
 wackyacp model --help           # model get|set
-wackyagy --help                 # wackyagy bridge flags
+wackyacp --help                 # bridge flags
 ```
 
 ### Bridge / dispatch mode
