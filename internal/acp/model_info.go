@@ -34,7 +34,7 @@ type ModelInfo struct {
 }
 
 // ConfigOption is one entry of a harness configOptions array. The ACP spec
-// models the model selector with id/currentValue; the claude-acp and wackyagy
+// models the model selector with id/currentValue; the claude-acp and agy
 // dialects use the key/category/selected/value aliases instead. Every field
 // name real harnesses send on the wire stays decodable - dropping one is a
 // bridge break, not a cleanup.

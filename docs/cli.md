@@ -9,7 +9,6 @@ examples and expected output.
 wackyacp --help                 # dispatch-mode flag catalog (incl. claude-sdk driver flags)
 wackyacp serve --help           # serve mode: stdio, TCP, and --remote dial
 wackyacp model --help           # model get|set
-wackyacp --help                 # bridge flags
 ```
 
 ## wackyacp (bridge dispatch mode)
@@ -38,7 +37,7 @@ REMOTE_MANIFEST line, not by hand. Two runtime drivers:
 Example REMOTE_MANIFEST lines:
 
 ```bash
-agy:           wackyacp --harness-cmd=agy --harness-args=--prompt --agent-folder=/abs/path/to/agy
+agy:           wackyacp --harness-cmd=agy --harness-args=acp --permission-mode=approve --agent-folder=/abs/path/to/agy
 claude-review: wackyacp --harness-cmd=npx --harness-args=-y @agentclientprotocol/claude-agent-acp --agent-folder=/abs/path/to/claude-review
 ```
 
