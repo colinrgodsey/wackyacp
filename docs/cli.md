@@ -9,7 +9,6 @@ examples and expected output.
 wackyacp --help                 # dispatch-mode flag catalog (incl. claude-sdk driver flags)
 wackyacp serve --help           # serve mode: stdio, TCP, and --remote dial
 wackyacp model --help           # model get|set
-wackyagy --help                 # wackyagy bridge flags
 ```
 
 ## wackyacp (bridge dispatch mode)
@@ -38,7 +37,7 @@ REMOTE_MANIFEST line, not by hand. Two runtime drivers:
 Example REMOTE_MANIFEST lines:
 
 ```bash
-agy:           wackyacp --harness-cmd=agy --harness-args=--prompt --agent-folder=/abs/path/to/agy
+agy:           wackyacp --harness-cmd=agy --harness-args=acp --permission-mode=approve --agent-folder=/abs/path/to/agy
 claude-review: wackyacp --harness-cmd=npx --harness-args=-y @agentclientprotocol/claude-agent-acp --agent-folder=/abs/path/to/claude-review
 ```
 
@@ -138,36 +137,16 @@ wackyacp model set --agent-folder=/abs/path/to/agy deepseek-v4-pro
   (`{"error": ..., "code": -32602}`).
 - Takes the per-agent session lock so it cannot interleave with a live turn.
 
-## wackyagy (Antigravity bridge)
+## agy (Antigravity) via the generic bridge
 
-Purpose-built bridge exposing Google's Antigravity CLI (`agy`) as an ACP agent
-over newline-delimited JSON-RPC 2.0 on stdin/stdout. Polls agy's conversation
-store for live deltas; persists bridge state under `~/.wackyacp/agy-acp`.
+The Antigravity CLI speaks ACP on stdin/stdout, so it needs no dedicated bridge. Run it
+through the generic harness with:
 
 ```bash
-wackyagy --agy-bin=/usr/local/bin/agy --workdir=/abs/path/to/agy
+wackyacp --harness-cmd=agy --harness-args=acp --permission-mode=approve --agent-folder=/abs/path/to/agent
 ```
 
-Flags and defaults:
-
-- `--agy-bin` (default `/usr/local/bin/agy`, then `agy` on PATH).
-- `--workdir`: working directory for agy and the directory shared with it
-  (default: process cwd).
-- `--conversations-dir` (default `~/.gemini/antigravity-cli/conversations`).
-- `--state-dir` (default `~/.wackyacp/agy-acp`).
-- `--log-dir` (default `~/.gemini/antigravity-cli/log`).
-- `--extra-args`: extra agy arguments, shell-quoted (env `AGY_EXTRA_ARGS`).
-- `--print-timeout` (default `20m`): agy `--print-timeout` value.
-- `--poll-interval` (default `100ms`): how often to re-read the conversation
-  database.
-- `--show-narration`: keep agy's leading "I will ..." planning lines in the
-  output (env `AGY_SHOW_NARRATION`).
-- `--permission-mode` (default `deny`): how tool permission requests are
-  handled — `deny` (agy default, headless agy denies) or `approve` (passes
-  `agy --dangerously-skip-permissions`).
-- `--version`: print version and exit.
-
-Diagnostics go to stderr; protocol messages only on stdout.
+Diagnostics go to stderr; the agent folder holds the ACP conversation state.
 
 ## Per-session model selection (`/model` slash passthrough)
 
