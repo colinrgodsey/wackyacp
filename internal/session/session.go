@@ -59,6 +59,14 @@ func AcquireLock(ctx context.Context, agentFolder string) (*Lock, error) {
 			if contended {
 				fmt.Fprintf(os.Stderr, "acp-session: acquired lock on %s after waiting\n", lockPath)
 			}
+			// Record the holder PID so `wackypub workspace locks` and the cancel
+			// path can name the bridge that is running the agent's turn. This is
+			// advisory only - the flock is the lock - mirroring wackypub's own
+			// session.lock convention.
+			_ = f.Truncate(0)
+			_, _ = f.Seek(0, 0)
+			_, _ = f.WriteString(fmt.Sprintf("%d\n", os.Getpid()))
+			_ = f.Sync()
 			return &Lock{file: f, path: lockPath}, nil
 		}
 		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
@@ -85,6 +93,10 @@ func (l *Lock) Release() error {
 	if l.file == nil {
 		return nil
 	}
+	// Drop the PID hint before unlocking so an idle lock never leaves a live
+	// PID behind for a would-be-holder lookup to misread (same convention as
+	// wackypub's SessionLock.Release).
+	_ = l.file.Truncate(0)
 	unlockErr := syscall.Flock(int(l.file.Fd()), syscall.LOCK_UN)
 	closeErr := l.file.Close()
 	l.file = nil

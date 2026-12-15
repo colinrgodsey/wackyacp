@@ -37,6 +37,11 @@ type acpShim struct {
 	respChans    sync.Map // map[any]chan *rpcMessage
 	modelMu      sync.Mutex
 	currentModel string
+
+	// cancelCh is closed when the client sends session/cancel; a
+	// block-until-cancel turn waits on it so cancel can be exercised against a
+	// genuinely in-flight harness turn.
+	cancelCh chan struct{}
 }
 
 func (s *acpShim) getModel() string {
@@ -429,6 +434,29 @@ func (s *acpShim) handleMessage(msg *rpcMessage) error {
 				},
 			})
 
+		case "block-until-cancel":
+			// Hold the turn (and therefore the shim process, therefore wackyacp's
+			// acp-session.lock flock) until the client sends session/cancel or the
+			// stdin closes. Mirrors a real harness turn that is genuinely in
+			// flight while the cancel regression test exercises it.
+			select {
+			case <-s.cancelCh:
+			case <-time.After(2 * time.Minute):
+			}
+			_ = s.sendNotification("session/update", map[string]any{
+				"sessionId": params.SessionID,
+				"update": map[string]any{
+					"sessionUpdate": "agent_message_chunk",
+					"content": map[string]any{
+						"type": "text",
+						"text": "held: " + promptText,
+					},
+				},
+			})
+			return s.sendResult(msg.ID, map[string]any{
+				"stopReason": "end_turn",
+			})
+
 		case "hold-turn":
 			// Hold the turn (and therefore the shim process, and therefore wackyacp's
 			// acp-session.lock flock) for ~1s so a concurrently-started second bridge has
@@ -542,6 +570,11 @@ func (s *acpShim) handleMessage(msg *rpcMessage) error {
 		})
 
 	case "session/cancel":
+		select {
+		case <-s.cancelCh:
+		default:
+			close(s.cancelCh)
+		}
 		return nil
 
 	default:
@@ -592,9 +625,10 @@ func main() {
 	flag.Parse()
 
 	shim := &acpShim{
-		script: *script,
-		reader: bufio.NewReader(os.Stdin),
-		writer: os.Stdout,
+		script:   *script,
+		reader:   bufio.NewReader(os.Stdin),
+		writer:   os.Stdout,
+		cancelCh: make(chan struct{}),
 	}
 
 	if err := shim.run(); err != nil {
