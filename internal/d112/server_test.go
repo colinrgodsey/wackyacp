@@ -982,3 +982,55 @@ func TestD112_Scratchpad_CrossAgent(t *testing.T) {
 		t.Errorf("expected PermissionDenied for non-allowlisted agentC diff, got: %v (code: %v)", err, status.Code(err))
 	}
 }
+
+// TestD112_CancelTurn drives the CancelTurn RPC: it must reach the driver's
+// Cancel with the served session id and return success.
+func TestD112_CancelTurn(t *testing.T) {
+	cancelCh := make(chan string, 1)
+	driver := &mockACPDriver{cancelCh: cancelCh}
+	client, cleanup := setupTestServer(driver)
+	defer cleanup()
+
+	if _, err := client.CancelTurn(context.Background(), &agentv1.CancelTurnRequest{
+		AgentId: "agent-test",
+	}); err != nil {
+		t.Fatalf("CancelTurn failed: %v", err)
+	}
+
+	select {
+	case sid := <-cancelCh:
+		if sid != "test-session-123" {
+			t.Errorf("expected driver.Cancel with test-session-123, got %q", sid)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for driver.Cancel")
+	}
+}
+
+// TestD112_CancelTurn_NoTurnInFlight stays tolerant: cancelling when nothing
+// is running is a no-op success (matching the native in-process path), so a
+// wackydiscord stop or CLI cancel that races an already-finished turn does not
+// surface a spurious error.
+func TestD112_CancelTurn_NoTurnInFlight(t *testing.T) {
+	driver := &mockACPDriver{}
+	client, cleanup := setupTestServer(driver)
+	defer cleanup()
+
+	if _, err := client.CancelTurn(context.Background(), &agentv1.CancelTurnRequest{
+		AgentId: "agent-test",
+	}); err != nil {
+		t.Fatalf("CancelTurn with no in-flight turn failed: %v", err)
+	}
+}
+
+// TestD112_CancelTurn_RequiresAgentID pins the argument contract.
+func TestD112_CancelTurn_RequiresAgentID(t *testing.T) {
+	driver := &mockACPDriver{}
+	client, cleanup := setupTestServer(driver)
+	defer cleanup()
+
+	_, err := client.CancelTurn(context.Background(), &agentv1.CancelTurnRequest{})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument for empty agent id, got %v", err)
+	}
+}

@@ -161,6 +161,21 @@ func (s *Server) GenerateTurnStream(req *agentv1.GenerateTurnStreamRequest, stre
 	return nil
 }
 
+// CancelTurn implements agentv1.AgentServiceServer. The bridge harness runs one
+// conversation at a time; cancelling means interrupting whatever turn is in
+// flight on the driver (the ACP client sends session/cancel; the claude-sdk
+// driver interrupts its worker). This is a no-op when nothing is running -
+// tolerant like the native in-process cancel path.
+func (s *Server) CancelTurn(ctx context.Context, req *agentv1.CancelTurnRequest) (*agentv1.CancelTurnResponse, error) {
+	if req.GetAgentId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "agent_id is required")
+	}
+	if err := s.driver.Cancel(s.sessionID); err != nil {
+		return nil, status.Errorf(codes.Internal, "cancel turn: %v", err)
+	}
+	return &agentv1.CancelTurnResponse{}, nil
+}
+
 func (s *Server) AddAndGenerateTurnStream(req *agentv1.AddAndGenerateTurnStreamRequest, stream agentv1.AgentService_AddAndGenerateTurnStreamServer) error {
 	if !s.beginTurn() {
 		return errTurnBusy()
