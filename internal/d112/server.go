@@ -52,6 +52,26 @@ func NewServer(driver ACPDriver, sessionID, agentFolder string) *Server {
 	}
 }
 
+// holdSessionLock takes the agent's own session.lock for the duration of one
+// turn when the agent folder exists (the real bridged deployment - wackyacp is
+// launched with --agent-folder pointing at a populated agent directory). D121
+// contract: whoever runs a bridged turn holds the agent's session.lock with its
+// PID for the whole turn, and wackypub cancel knows only that file. The bridge
+// is the turn runner, so it holds the same lock a native turn would hold - never
+// a downstream lock name. If the folder does not exist there is no lock file to
+// hold and no turn that cancel could find there anyway, so the turn proceeds
+// without the hold rather than failing.
+func (s *Server) holdSessionLock(ctx context.Context) (func(), error) {
+	if info, err := os.Stat(s.agentFolder); err != nil || !info.IsDir() {
+		return func() {}, nil
+	}
+	lock, err := agent.AcquireSessionLockContext(ctx, s.agentFolder)
+	if err != nil {
+		return func() {}, nil
+	}
+	return func() { lock.Release() }, nil
+}
+
 // beginTurn reserves the single in-flight slot. Returns false if another turn is active.
 func (s *Server) beginTurn() bool {
 	s.turnMu.Lock()
@@ -115,6 +135,11 @@ func (s *Server) GenerateTurnStream(req *agentv1.GenerateTurnStreamRequest, stre
 	}
 	defer s.endTurn()
 	ctx := stream.Context()
+	release, err := s.holdSessionLock(ctx)
+	if err != nil {
+		return translateError(err)
+	}
+	defer release()
 	defer func() {
 		if ctx.Err() != nil {
 			_ = s.driver.Cancel(s.sessionID)
@@ -182,6 +207,11 @@ func (s *Server) AddAndGenerateTurnStream(req *agentv1.AddAndGenerateTurnStreamR
 	}
 	defer s.endTurn()
 	ctx := stream.Context()
+	release, err := s.holdSessionLock(ctx)
+	if err != nil {
+		return translateError(err)
+	}
+	defer release()
 	defer func() {
 		if ctx.Err() != nil {
 			_ = s.driver.Cancel(s.sessionID)
@@ -241,6 +271,11 @@ func (s *Server) GenerateTurn(ctx context.Context, req *agentv1.GenerateTurnRequ
 		return nil, errTurnBusy()
 	}
 	defer s.endTurn()
+	release, err := s.holdSessionLock(ctx)
+	if err != nil {
+		return nil, translateError(err)
+	}
+	defer release()
 	defer func() {
 		if ctx.Err() != nil {
 			_ = s.driver.Cancel(s.sessionID)
@@ -271,6 +306,11 @@ func (s *Server) AddAndGenerateTurn(ctx context.Context, req *agentv1.AddAndGene
 		return nil, errTurnBusy()
 	}
 	defer s.endTurn()
+	release, err := s.holdSessionLock(ctx)
+	if err != nil {
+		return nil, translateError(err)
+	}
+	defer release()
 	defer func() {
 		if ctx.Err() != nil {
 			_ = s.driver.Cancel(s.sessionID)
