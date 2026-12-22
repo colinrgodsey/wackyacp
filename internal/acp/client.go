@@ -35,8 +35,11 @@ type activeTurn struct {
 	usage     UsageMetrics
 	mu        sync.Mutex
 	textBuf   strings.Builder
-	closed    bool
-	chunkMu   sync.Mutex
+	// pendingSep marks that the next text run after a tool call is a new part
+	// and must be preceded by a blank-line separator.
+	pendingSep bool
+	closed     bool
+	chunkMu    sync.Mutex
 }
 
 func (t *activeTurn) appendText(text string) {
@@ -47,6 +50,10 @@ func (t *activeTurn) appendText(text string) {
 	defer t.mu.Unlock()
 	if t.closed {
 		return
+	}
+	if t.pendingSep {
+		t.textBuf.WriteString("\n\n")
+		t.pendingSep = false
 	}
 	t.textBuf.WriteString(text)
 }
@@ -557,7 +564,8 @@ func (c *Client) handleIncomingNotification(line []byte) {
 	case UpdateKindToolCall:
 		// The text run before a tool call is complete: flush it so the D112
 		// stream delivers the text before the tool call (ordering, not
-		// coalescing - the run itself is not split).
+		// coalescing - the run itself is not split). The next text run is a
+		// new part: mark it so appendText prefixes a blank-line separator.
 		_ = turn.flush()
 		var raw rawToolUpdate
 		if err := json.Unmarshal(params.Update, &raw); err == nil {
@@ -566,6 +574,9 @@ func (c *Client) handleIncomingNotification(line []byte) {
 				_ = turn.callbacks.OnToolCall(call)
 			}
 		}
+		turn.mu.Lock()
+		turn.pendingSep = true
+		turn.mu.Unlock()
 
 	case UpdateKindToolCallUpdate:
 		var raw rawToolUpdate

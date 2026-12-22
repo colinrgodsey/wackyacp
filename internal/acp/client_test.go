@@ -655,12 +655,13 @@ func TestClient_Coalesce_BoundaryFlushOnToolCall(t *testing.T) {
 
 	chunksMu.Lock()
 	defer chunksMu.Unlock()
-	// A tool call is a real boundary (text before it is flushed before the
-	// call), but tool_call_update and usage_update are interleaved
-	// notifications: they must not split the text run that follows.
+	// A tool call is a real boundary: text before it flushes before the call,
+	// and the next text run starts with a blank-line separator. tool_call_update
+	// and usage_update are interleaved notifications and must not split the
+	// text run that follows.
 	want := []string{
 		"I will check the file.",
-		"The file has 3 lines.All done.",
+		"\n\nThe file has 3 lines.All done.",
 	}
 	if len(chunks) != len(want) {
 		t.Fatalf("expected %d chunks, got %d: %v", len(want), len(chunks), chunks)
@@ -790,6 +791,68 @@ func TestClient_Coalesce_LongStreamInterleavedNonTextUnsplit(t *testing.T) {
 	}
 	if chunks[0] != want {
 		t.Errorf("byte-exact delivery failed\ngot  %q\nwant %q", chunks[0], want)
+	}
+}
+
+// TestClient_TextToolTextSeparatesParts pins the ACP part separator: text
+// before a tool call flushes, and the text after the tool call must start
+// with a blank-line separator, delivered as part of the next run.
+func TestClient_TextToolTextSeparatesParts(t *testing.T) {
+	client, harness, cleanup := newPipeMockHarness(t)
+	defer cleanup()
+
+	var (
+		chunksMu sync.Mutex
+		chunks   []string
+	)
+	callbacks := TurnCallbacks{
+		OnChunk: func(text string) error {
+			chunksMu.Lock()
+			chunks = append(chunks, text)
+			chunksMu.Unlock()
+			return nil
+		},
+	}
+
+	want := []string{
+		"I will check the logs.",
+		"\n\nDone, 3 errors found.",
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, id := harness.readRequest()
+		harness.sendChunk("sess-1", "I will check ")
+		harness.sendChunk("sess-1", "the logs.")
+		harness.sendUpdate("sess-1", map[string]any{
+			"sessionUpdate": "tool_call",
+			"toolCallId":    "call-1",
+			"title":         "Bash",
+		})
+		harness.sendUpdate("sess-1", map[string]any{
+			"sessionUpdate": "tool_call_update",
+			"toolCallId":    "call-1",
+			"status":        "completed",
+		})
+		harness.sendChunk("sess-1", "Done, 3 errors ")
+		harness.sendChunk("sess-1", "found.")
+		harness.sendPromptResponse(id, "end_turn")
+	}()
+
+	if _, err := client.Prompt(context.Background(), "sess-1", "tail logs", callbacks); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	<-done
+
+	chunksMu.Lock()
+	defer chunksMu.Unlock()
+	if len(chunks) != len(want) {
+		t.Fatalf("expected %d chunks, got %d: %v", len(want), len(chunks), chunks)
+	}
+	for i := range want {
+		if chunks[i] != want[i] {
+			t.Errorf("chunk %d = %q, want %q", i, chunks[i], want[i])
+		}
 	}
 }
 
@@ -1292,7 +1355,7 @@ func TestClient_ToolCallEventsAndFlushOrder(t *testing.T) {
 		"chunk:pre-tool text",
 		"tool_call:call-abc:bash:command=echo 123",
 		"tool_call_update:call-abc:bash:completed",
-		"chunk:post-tool text",
+		"chunk:\n\npost-tool text",
 	}
 	if len(events) != len(wantEvents) {
 		t.Fatalf("got events %v, want %v", events, wantEvents)

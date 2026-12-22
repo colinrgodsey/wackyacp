@@ -13,7 +13,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -91,13 +90,13 @@ type Driver struct {
 	enc        *json.Encoder
 	pending    map[int64]chan *workerEvent
 	callbacks  map[int64]*acp.TurnCallbacks
-	// pendingText buffers streamed text deltas per turn so they are delivered
-	// as one contiguous OnChunk at real boundaries (tool call, turn result),
-	// not as raw per-delta fragments. Mirrors the ACP activeTurn buffer.
-	pendingText map[int64]*strings.Builder
-	ready       chan struct{}
-	readyErr    error
-	gone        chan struct{}
+	// pendingSep marks a turn whose next text delta must be preceded by a
+	// blank-line part separator (a tool call just happened, so the next text
+	// run is a new part). Text deltas are never buffered - live streaming stays.
+	pendingSep map[int64]bool
+	ready      chan struct{}
+	readyErr   error
+	gone       chan struct{}
 
 	idCounter atomic.Int64
 
@@ -136,7 +135,7 @@ func New(cfg Config) (*Driver, error) {
 		persisted:     cfg.SessionID != "",
 		pending:       make(map[int64]chan *workerEvent),
 		callbacks:     make(map[int64]*acp.TurnCallbacks),
-		pendingText:   make(map[int64]*strings.Builder),
+		pendingSep:    make(map[int64]bool),
 		ready:         make(chan struct{}),
 		gone:          make(chan struct{}),
 		sessionID:     cfg.SessionID,
@@ -445,30 +444,26 @@ func (d *Driver) deliverEvent(ev *workerEvent) {
 	}
 	switch ev.Kind {
 	case kindText:
-		if ev.Text != "" {
-			buf := d.pendingText[ev.ID]
-			if buf == nil {
-				buf = &strings.Builder{}
-				d.pendingText[ev.ID] = buf
-			}
-			buf.WriteString(ev.Text)
-		}
+		// Live streaming: every text delta is delivered immediately, never
+		// buffered. If a tool call happened earlier in this turn, the first
+		// delta of the next text run is prefixed with a part separator so the
+		// CLI does not run "check the logs" and "found 3 errors" together.
+		sep := d.pendingSep[ev.ID]
+		delete(d.pendingSep, ev.ID)
 		d.mu.Unlock()
-		return
-	}
-	d.mu.Unlock()
-	switch ev.Kind {
+		if sep && cbs.OnChunk != nil {
+			_ = cbs.OnChunk("\n\n")
+		}
+		if cbs.OnChunk != nil && ev.Text != "" {
+			_ = cbs.OnChunk(ev.Text)
+		}
 	case kindWarning:
-		// Flush pending text before a warning so the operator sees the run up
-		// to the warning, then warn. A warning is a real boundary.
-		d.flushPendingText(ev.ID, cbs)
+		d.mu.Unlock()
 		if cbs.OnWarning != nil && ev.Text != "" {
 			_ = cbs.OnWarning(ev.Text)
 		}
 	case kindToolCall:
-		// The text run before a tool call is complete: deliver it first so the
-		// stream carries text before the tool call.
-		d.flushPendingText(ev.ID, cbs)
+		d.mu.Unlock()
 		d.seq++
 		if cbs.OnToolCall != nil {
 			_ = cbs.OnToolCall(&agentv1.ToolCall{
@@ -478,7 +473,12 @@ func (d *Driver) deliverEvent(ev *workerEvent) {
 				Seq:         d.seq,
 			})
 		}
+		// The next text run after this tool call is a new part.
+		d.mu.Lock()
+		d.pendingSep[ev.ID] = true
+		d.mu.Unlock()
 	case kindToolUpdate:
+		d.mu.Unlock()
 		if cbs.OnToolCallUpdate != nil {
 			_ = cbs.OnToolCallUpdate(&agentv1.ToolCallUpdate{
 				CallId:   orNewCallID(ev.CallID),
@@ -489,24 +489,7 @@ func (d *Driver) deliverEvent(ev *workerEvent) {
 	case kindThinking:
 		// Thinking has no place on the D112 turn surface. Dropping it beats
 		// smuggling it through as text, which would corrupt rendered replies.
-	}
-}
-
-// flushPendingText delivers any buffered text for a turn and removes the buffer.
-// Called at real boundaries; the ACP equivalent is activeTurn.flush.
-func (d *Driver) flushPendingText(id int64, cbs *acp.TurnCallbacks) {
-	d.mu.Lock()
-	buf := d.pendingText[id]
-	if buf == nil || buf.Len() == 0 {
-		delete(d.pendingText, id)
 		d.mu.Unlock()
-		return
-	}
-	text := buf.String()
-	delete(d.pendingText, id)
-	d.mu.Unlock()
-	if cbs != nil && cbs.OnChunk != nil {
-		_ = cbs.OnChunk(text)
 	}
 }
 
@@ -531,14 +514,11 @@ func mapToolStatus(status string) string {
 
 func (d *Driver) deliverResult(ev *workerEvent) {
 	d.mu.Lock()
-	cbs := d.callbacks[ev.ID]
 	ch := d.pending[ev.ID]
 	delete(d.pending, ev.ID)
 	delete(d.callbacks, ev.ID)
+	delete(d.pendingSep, ev.ID)
 	d.mu.Unlock()
-	if cbs != nil {
-		d.flushPendingText(ev.ID, cbs)
-	}
 	if ch != nil {
 		select {
 		case ch <- ev:
@@ -720,7 +700,7 @@ func (d *Driver) forgetRequest(id int64) {
 	d.mu.Lock()
 	delete(d.pending, id)
 	delete(d.callbacks, id)
-	delete(d.pendingText, id)
+	delete(d.pendingSep, id)
 	d.mu.Unlock()
 }
 

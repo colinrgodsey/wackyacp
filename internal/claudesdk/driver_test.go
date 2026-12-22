@@ -93,6 +93,16 @@ func TestHelperFakeWorker(t *testing.T) {
 				// the scanner cause, not a silent generic exit.
 				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: strings.Repeat("a", 64*1024+1)})
 				os.Exit(0)
+			case "sep":
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: "I will check "})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: "the logs."})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindToolCall, CallID: "call-sep", ToolName: "Bash", ArgsSummary: "tail /var/log"})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindToolUpdate, CallID: "call-sep", Status: "completed"})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: "Done, 3 errors "})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: "found."})
+				out(workerEvent{Type: frameResult, ID: reqID, SessionID: sid,
+					StopReason: "end_turn", Usage: &usageFrame{InputTokens: 1, OutputTokens: 2, TotalTokens: 3}})
+				os.Exit(0)
 			case "multi":
 				turn++
 				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: fmt.Sprintf("turn-%d", turn)})
@@ -206,8 +216,8 @@ func TestDriverPromptMapsChunksToolsAndUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Prompt: %v", err)
 	}
-	if got := chunks; len(got) != 1 || got[0] != "hello world" {
-		t.Errorf("chunks = %q, want one coalesced 'hello world'", got)
+	if got := chunks; len(got) != 2 || strings.Join(got, "") != "hello world" {
+		t.Errorf("chunks = %q, want live deltas joining to 'hello world'", got)
 	}
 	if len(tools) != 1 || tools[0] != "Bash" {
 		t.Errorf("tool calls = %v, want [Bash]", tools[0:0])
@@ -251,7 +261,8 @@ func TestDriver_LongStreamCoalescedByteExact(t *testing.T) {
 		t.Errorf("stop reason = %q", result.StopReason)
 	}
 	// The long answer is "The quick brown fox jumps over the lazy dog. " + want
-	// + " Tail." -- assert the exact contiguous concatenation.
+	// + " Tail." -- deltas are delivered live, so byte-exactness is over the
+	// joined stream, NOT one coalesced chunk.
 	joined := ""
 	for _, c := range chunks {
 		joined += c
@@ -260,8 +271,8 @@ func TestDriver_LongStreamCoalescedByteExact(t *testing.T) {
 	if joined != wantAll {
 		t.Errorf("byte-exact delivery failed\ngot  %q\nwant %q", joined, wantAll)
 	}
-	if len(chunks) != 1 {
-		t.Errorf("expected 1 coalesced chunk, got %d: %v", len(chunks), chunks)
+	if len(chunks) < 2 {
+		t.Errorf("expected live per-delta chunks, got %d", len(chunks))
 	}
 }
 
@@ -282,6 +293,41 @@ func TestDriver_OverSizeFrameSurfacesError(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "token too long") {
 		t.Fatalf("error = %v, want scanner token-too-long cause", err)
+	}
+}
+
+// TestDriver_TextToolTextSeparatesParts pins the part-separator behavior: a
+// text run after a tool call must start with "\n\n" so "I will check the
+// logs.Done, 3 errors found." does not print as one run-on line, while the
+// first run is delivered live without a leading separator.
+func TestDriver_TextToolTextSeparatesParts(t *testing.T) {
+	d := newTestDriver(t, "sep", "")
+
+	var chunks []string
+	cbs := acp.TurnCallbacks{
+		OnChunk: func(text string) error { chunks = append(chunks, text); return nil },
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := d.Prompt(ctx, "", "tail logs", cbs); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	joined := strings.Join(chunks, "")
+	want := "I will check the logs.\n\nDone, 3 errors found."
+	if joined != want {
+		t.Fatalf("joined stream = %q, want %q", joined, want)
+	}
+	// The separator must be its own delivered chunk so the CLI's contiguous
+	// printer places it between the parts, not glued to the last word.
+	found := false
+	for _, c := range chunks {
+		if c == "\n\n" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no standalone \\n\\n separator chunk in %q", chunks)
 	}
 }
 
