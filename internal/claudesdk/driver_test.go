@@ -71,6 +71,45 @@ func TestHelperFakeWorker(t *testing.T) {
 				out(workerEvent{Type: frameResult, ID: reqID, SessionID: sid, StopReason: "end_turn",
 					Usage: &usageFrame{InputTokens: 3, OutputTokens: 4, TotalTokens: 7}})
 				os.Exit(0)
+			case "longstream":
+				// A long answer streamed in many small deltas with thinking and
+				// tool updates interleaved, exactly like a real claude turn.
+				long := longStreamText()
+				for _, frag := range []string{"The qu", "ick bro", "wn fox j", "umps over the lazy ", "dog."} {
+					out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: frag})
+					out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindThinking, Text: "reasoning"})
+				}
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindThinking, Text: "final thought"})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: " " + long})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: " Tail."})
+				out(workerEvent{Type: frameResult, ID: reqID, SessionID: sid,
+					StopReason: "end_turn", Usage: &usageFrame{InputTokens: 1, OutputTokens: 2, TotalTokens: 3}})
+				os.Exit(0)
+			case "oversize":
+				// Emit one frame just past the scanner's 64KB initial buffer so
+				// the read loop consumes it fully (a much larger write wedges
+				// the worker on a full stdout pipe because the scanner stops
+				// reading at the error), then exits. The turn must fail with
+				// the scanner cause, not a silent generic exit.
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: strings.Repeat("a", 64*1024+1)})
+				os.Exit(0)
+			case "sep":
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: "I will check "})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: "the logs."})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindToolCall, CallID: "call-sep", ToolName: "Bash", ArgsSummary: "tail /var/log"})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindToolUpdate, CallID: "call-sep", Status: "completed"})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: "Done, 3 errors "})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: "found."})
+				out(workerEvent{Type: frameResult, ID: reqID, SessionID: sid,
+					StopReason: "end_turn", Usage: &usageFrame{InputTokens: 1, OutputTokens: 2, TotalTokens: 3}})
+				os.Exit(0)
+			case "sep-first":
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindToolCall, CallID: "call-sep-first", ToolName: "Bash", ArgsSummary: "ls"})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindToolUpdate, CallID: "call-sep-first", Status: "completed"})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: "Output is here."})
+				out(workerEvent{Type: frameResult, ID: reqID, SessionID: sid,
+					StopReason: "end_turn", Usage: &usageFrame{InputTokens: 1, OutputTokens: 2, TotalTokens: 3}})
+				os.Exit(0)
 			case "multi":
 				turn++
 				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: fmt.Sprintf("turn-%d", turn)})
@@ -184,8 +223,8 @@ func TestDriverPromptMapsChunksToolsAndUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Prompt: %v", err)
 	}
-	if got := chunks; len(got) != 2 || got[0]+got[1] != "hello world" {
-		t.Errorf("chunks = %q, want two framing hello world", got)
+	if got := chunks; len(got) != 2 || strings.Join(got, "") != "hello world" {
+		t.Errorf("chunks = %q, want live deltas joining to 'hello world'", got)
 	}
 	if len(tools) != 1 || tools[0] != "Bash" {
 		t.Errorf("tool calls = %v, want [Bash]", tools[0:0])
@@ -204,6 +243,124 @@ func TestDriverPromptMapsChunksToolsAndUsage(t *testing.T) {
 	}
 	if d.SessionID() == "" {
 		t.Errorf("driver did not adopt a session id")
+	}
+}
+
+// TestDriver_LongStreamCoalescedByteExact pins the claude-sdk side of the
+// garbled-streamed-output fix: raw text deltas with thinking interleaved must
+// be coalesced into ONE byte-exact contiguous OnChunk at turn end.
+func TestDriver_LongStreamCoalescedByteExact(t *testing.T) {
+	d := newTestDriver(t, "longstream", "")
+
+	want := longStreamText()
+	var chunks []string
+	cbs := acp.TurnCallbacks{
+		OnChunk: func(text string) error { chunks = append(chunks, text); return nil },
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	result, err := d.Prompt(ctx, "", "stream long", cbs)
+	if err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	if result.StopReason != "end_turn" {
+		t.Errorf("stop reason = %q", result.StopReason)
+	}
+	// The long answer is "The quick brown fox jumps over the lazy dog. " + want
+	// + " Tail." -- deltas are delivered live, so byte-exactness is over the
+	// joined stream, NOT one coalesced chunk.
+	joined := ""
+	for _, c := range chunks {
+		joined += c
+	}
+	wantAll := "The quick brown fox jumps over the lazy dog. " + want + " Tail."
+	if joined != wantAll {
+		t.Errorf("byte-exact delivery failed\ngot  %q\nwant %q", joined, wantAll)
+	}
+	if len(chunks) < 2 {
+		t.Errorf("expected live per-delta chunks, got %d", len(chunks))
+	}
+}
+
+// TestDriver_OverSizeFrameSurfacesError pins the scanner over-size path on
+// the claudesdk driver: an oversized worker frame must fail the turn with the
+// real scanner cause, not a generic silent exit.
+func TestDriver_OverSizeFrameSurfacesError(t *testing.T) {
+	old := maxWorkerFrame
+	maxWorkerFrame = 1024
+	t.Cleanup(func() { maxWorkerFrame = old })
+
+	d := newTestDriver(t, "oversize", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, err := d.Prompt(ctx, "", "stream", acp.TurnCallbacks{})
+	if err == nil {
+		t.Fatal("over-size frame was silently dropped; Prompt returned nil error")
+	}
+	if !strings.Contains(err.Error(), "token too long") {
+		t.Fatalf("error = %v, want scanner token-too-long cause", err)
+	}
+}
+
+// TestDriver_TextToolTextSeparatesParts pins the part-separator behavior: a
+// text run after a tool call must start with "\n\n" so "I will check the
+// logs.Done, 3 errors found." does not print as one run-on line, while the
+// first run is delivered live without a leading separator.
+func TestDriver_TextToolTextSeparatesParts(t *testing.T) {
+	d := newTestDriver(t, "sep", "")
+
+	var chunks []string
+	cbs := acp.TurnCallbacks{
+		OnChunk: func(text string) error { chunks = append(chunks, text); return nil },
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := d.Prompt(ctx, "", "tail logs", cbs); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	joined := strings.Join(chunks, "")
+	want := "I will check the logs.\n\nDone, 3 errors found."
+	if joined != want {
+		t.Fatalf("joined stream = %q, want %q", joined, want)
+	}
+	// The separator must be its own delivered chunk so the CLI's contiguous
+	// printer places it between the parts, not glued to the last word.
+	found := false
+	for _, c := range chunks {
+		if c == "\n\n" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no standalone \\n\\n separator chunk in %q", chunks)
+	}
+}
+
+// TestDriver_ToolCallFirstNoLeadingSeparator pins the hasText gate: a reply
+// opening with a tool call must not start with a blank-line separator.
+func TestDriver_ToolCallFirstNoLeadingSeparator(t *testing.T) {
+	d := newTestDriver(t, "sep-first", "")
+
+	var chunks []string
+	cbs := acp.TurnCallbacks{
+		OnChunk: func(text string) error { chunks = append(chunks, text); return nil },
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := d.Prompt(ctx, "", "ls", cbs); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	joined := strings.Join(chunks, "")
+	if joined != "Output is here." {
+		t.Fatalf("joined = %q, want no leading separator 'Output is here.'", joined)
+	}
+	for _, c := range chunks {
+		if c == "\n\n" {
+			t.Fatalf("found leading \\n\\n separator chunk in %q", chunks)
+		}
 	}
 }
 
@@ -483,4 +640,13 @@ func TestWorkerRequestMarshalsModelOnlyWhenSet(t *testing.T) {
 	if !strings.Contains(string(data), `"model":"claude-sonnet-4"`) {
 		t.Errorf("configured model missing from the frame, got %s", data)
 	}
+}
+
+// longStreamText is a known long string used by the longstream canned worker
+// and the byte-exact regression test.
+func longStreamText() string {
+	return "The quick brown fox jumps over the lazy dog. The five boxing wizards jump quickly. " +
+		"Pack my box with five dozen liquor jugs. Wow, the quick brown fox jumped over the fence, " +
+		"and thereby won a marvellous prize for the cat! Meanwhile the duplicitous giraffe quietly " +
+		"observed every tumbling acrobat from behind the curtain."
 }

@@ -832,7 +832,9 @@ func TestWackyacp_E2E_ToolCallStreaming(t *testing.T) {
 		}
 	}
 
-	if len(textChunks) != 2 || textChunks[0] != "calling tool" || textChunks[1] != "tool call finished" {
+	// The text run after the tool call starts with a blank-line separator (the
+	// part boundary), so the second chunk is "\n\ntool call finished".
+	if len(textChunks) != 2 || textChunks[0] != "calling tool" || textChunks[1] != "\n\ntool call finished" {
 		t.Errorf("unexpected text chunks: %v", textChunks)
 	}
 	if len(toolCalls) != 1 {

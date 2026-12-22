@@ -35,8 +35,15 @@ type activeTurn struct {
 	usage     UsageMetrics
 	mu        sync.Mutex
 	textBuf   strings.Builder
-	closed    bool
-	chunkMu   sync.Mutex
+	// emittedText is set once any text has been appended this turn. It gates
+	// the part separator: a turn that opens with a tool call must not start
+	// with blank lines, so the separator is only added after text was emitted.
+	emittedText bool
+	// pendingSep marks that the next text run after a tool call is a new part
+	// and must be preceded by a blank-line separator.
+	pendingSep bool
+	closed     bool
+	chunkMu    sync.Mutex
 }
 
 func (t *activeTurn) appendText(text string) {
@@ -48,7 +55,12 @@ func (t *activeTurn) appendText(text string) {
 	if t.closed {
 		return
 	}
+	if t.pendingSep {
+		t.textBuf.WriteString("\n\n")
+		t.pendingSep = false
+	}
 	t.textBuf.WriteString(text)
+	t.emittedText = true
 }
 
 func (t *activeTurn) flushInternal(closeTurn bool) error {
@@ -86,6 +98,11 @@ func (t *activeTurn) closeAndFlush() error {
 }
 
 // Client implements a bidirectional ACP JSON-RPC client over stdio.
+// maxHarnessLine bounds a single ACP frame read from the harness stdout. The
+// default is large (64MB); an over-size frame is an error surfaced to the turn,
+// not a silent drop, and tests may shrink this to exercise that path cheaply.
+var maxHarnessLine = 64 * 1024 * 1024
+
 type Client struct {
 	stdin     io.WriteCloser
 	stdout    io.ReadCloser
@@ -143,8 +160,7 @@ func NewClient(stdin io.WriteCloser, stdout io.ReadCloser) *Client {
 
 func (c *Client) readLoop() {
 	scanner := bufio.NewScanner(c.stdout)
-	buf := make([]byte, 64*1024)
-	scanner.Buffer(buf, 10*1024*1024) // 10MB max line buffer
+	scanner.Buffer(make([]byte, 0, 64*1024), maxHarnessLine)
 
 	for scanner.Scan() {
 		line := scanner.Bytes()
@@ -500,7 +516,6 @@ func (c *Client) handleIncomingNotification(line []byte) {
 
 	if notif.Method != MethodSessionUpdate {
 		if turn := c.activeTurnRef(); turn != nil {
-			_ = turn.flush()
 			if turn.callbacks.OnWarning != nil {
 				_ = turn.callbacks.OnWarning("unmapped acp notification: " + notif.Method)
 			}
@@ -534,10 +549,6 @@ func (c *Client) handleIncomingNotification(line []byte) {
 		return
 	}
 
-	if update.SessionUpdate != UpdateKindAgentMessageChunk {
-		_ = turn.flush()
-	}
-
 	switch update.SessionUpdate {
 	case UpdateKindAgentMessageChunk:
 		var content struct {
@@ -556,6 +567,11 @@ func (c *Client) handleIncomingNotification(line []byte) {
 		}
 
 	case UpdateKindToolCall:
+		// The text run before a tool call is complete: flush it so the D112
+		// stream delivers the text before the tool call (ordering, not
+		// coalescing - the run itself is not split). The next text run is a
+		// new part: mark it so appendText prefixes a blank-line separator.
+		_ = turn.flush()
 		var raw rawToolUpdate
 		if err := json.Unmarshal(params.Update, &raw); err == nil {
 			if turn.callbacks.OnToolCall != nil {
@@ -563,6 +579,13 @@ func (c *Client) handleIncomingNotification(line []byte) {
 				_ = turn.callbacks.OnToolCall(call)
 			}
 		}
+		turn.mu.Lock()
+		// Only separate when there is text before the call; a reply that opens
+		// with a tool call must not begin with blank lines.
+		if turn.emittedText {
+			turn.pendingSep = true
+		}
+		turn.mu.Unlock()
 
 	case UpdateKindToolCallUpdate:
 		var raw rawToolUpdate
