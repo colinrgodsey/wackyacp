@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -90,9 +91,13 @@ type Driver struct {
 	enc        *json.Encoder
 	pending    map[int64]chan *workerEvent
 	callbacks  map[int64]*acp.TurnCallbacks
-	ready      chan struct{}
-	readyErr   error
-	gone       chan struct{}
+	// pendingText buffers streamed text deltas per turn so they are delivered
+	// as one contiguous OnChunk at real boundaries (tool call, turn result),
+	// not as raw per-delta fragments. Mirrors the ACP activeTurn buffer.
+	pendingText map[int64]*strings.Builder
+	ready       chan struct{}
+	readyErr    error
+	gone        chan struct{}
 
 	idCounter atomic.Int64
 
@@ -131,6 +136,7 @@ func New(cfg Config) (*Driver, error) {
 		persisted:     cfg.SessionID != "",
 		pending:       make(map[int64]chan *workerEvent),
 		callbacks:     make(map[int64]*acp.TurnCallbacks),
+		pendingText:   make(map[int64]*strings.Builder),
 		ready:         make(chan struct{}),
 		gone:          make(chan struct{}),
 		sessionID:     cfg.SessionID,
@@ -362,6 +368,11 @@ func (d *Driver) failStart(gen int64, reason error) {
 	}
 }
 
+// maxWorkerFrame bounds a single worker stdout frame. The default is large
+// (64MB); an over-size frame surfaces as a turn error rather than a silent
+// drop, and tests may shrink this.
+var maxWorkerFrame = 64 * 1024 * 1024
+
 // readLoop demultiplexes worker frames. One goroutine per worker; it returns
 // when the worker closes stdout.
 func (d *Driver) readLoop(stdout io.Reader, cmd *exec.Cmd, gen int64, done chan struct{}) {
@@ -371,7 +382,7 @@ func (d *Driver) readLoop(stdout io.Reader, cmd *exec.Cmd, gen int64, done chan 
 		}
 	}()
 	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	scanner.Buffer(make([]byte, 0, 64*1024), maxWorkerFrame)
 	for scanner.Scan() {
 		line := append([]byte(nil), scanner.Bytes()...)
 		if len(line) == 0 {
@@ -384,11 +395,13 @@ func (d *Driver) readLoop(stdout io.Reader, cmd *exec.Cmd, gen int64, done chan 
 		}
 		d.dispatch(&ev)
 	}
+	var scanErr error
 	if err := scanner.Err(); err != nil {
+		scanErr = err
 		fmt.Fprintf(os.Stderr, "wackyacp claudesdk: worker stdout read error: %v\n", err)
 	}
 	_ = cmd.Wait()
-	d.shutdownWorker(gen)
+	d.shutdownWorker(gen, scanErr)
 }
 
 func (d *Driver) dispatch(ev *workerEvent) {
@@ -432,14 +445,25 @@ func (d *Driver) deliverEvent(ev *workerEvent) {
 	}
 	switch ev.Kind {
 	case kindText:
-		if cbs.OnChunk != nil && ev.Text != "" {
-			_ = cbs.OnChunk(ev.Text)
+		if ev.Text != "" {
+			buf := d.pendingText[ev.ID]
+			if buf == nil {
+				buf = &strings.Builder{}
+				d.pendingText[ev.ID] = buf
+			}
+			buf.WriteString(ev.Text)
 		}
 	case kindWarning:
+		// Flush pending text before a warning so the operator sees the run up
+		// to the warning, then warn. A warning is a real boundary.
+		d.flushPendingText(ev.ID, cbs)
 		if cbs.OnWarning != nil && ev.Text != "" {
 			_ = cbs.OnWarning(ev.Text)
 		}
 	case kindToolCall:
+		// The text run before a tool call is complete: deliver it first so the
+		// stream carries text before the tool call.
+		d.flushPendingText(ev.ID, cbs)
 		d.seq++
 		if cbs.OnToolCall != nil {
 			_ = cbs.OnToolCall(&agentv1.ToolCall{
@@ -460,6 +484,21 @@ func (d *Driver) deliverEvent(ev *workerEvent) {
 	case kindThinking:
 		// Thinking has no place on the D112 turn surface. Dropping it beats
 		// smuggling it through as text, which would corrupt rendered replies.
+	}
+}
+
+// flushPendingText delivers any buffered text for a turn and removes the buffer.
+// Called at real boundaries; the ACP equivalent is activeTurn.flush.
+func (d *Driver) flushPendingText(id int64, cbs *acp.TurnCallbacks) {
+	buf := d.pendingText[id]
+	if buf == nil || buf.Len() == 0 {
+		delete(d.pendingText, id)
+		return
+	}
+	text := buf.String()
+	delete(d.pendingText, id)
+	if cbs != nil && cbs.OnChunk != nil {
+		_ = cbs.OnChunk(text)
 	}
 }
 
@@ -484,10 +523,14 @@ func mapToolStatus(status string) string {
 
 func (d *Driver) deliverResult(ev *workerEvent) {
 	d.mu.Lock()
+	cbs := d.callbacks[ev.ID]
 	ch := d.pending[ev.ID]
 	delete(d.pending, ev.ID)
 	delete(d.callbacks, ev.ID)
 	d.mu.Unlock()
+	if cbs != nil {
+		d.flushPendingText(ev.ID, cbs)
+	}
 	if ch != nil {
 		select {
 		case ch <- ev:
@@ -640,6 +683,16 @@ func (d *Driver) runTurn(ctx context.Context, sid string, resume bool, promptTex
 			return nil, ctx.Err()
 		case <-d.goneSignal():
 			d.forgetRequest(id)
+			// The worker may have delivered a terminal frameError (scanner
+			// over-size, read failure) before going away; prefer its real
+			// cause over the generic mid-turn exit.
+			select {
+			case ev := <-ch:
+				if ev.Type == frameError {
+					return nil, fmt.Errorf("claudesdk: turn failed: %s", ev.Message)
+				}
+			default:
+			}
 			return nil, errors.New("claudesdk: worker exited mid-turn")
 		}
 	}
@@ -659,6 +712,7 @@ func (d *Driver) forgetRequest(id int64) {
 	d.mu.Lock()
 	delete(d.pending, id)
 	delete(d.callbacks, id)
+	delete(d.pendingText, id)
 	d.mu.Unlock()
 }
 
@@ -701,7 +755,9 @@ func (d *Driver) Close() error {
 }
 
 // shutdownWorker marks the worker dead and fails everything still waiting.
-func (d *Driver) shutdownWorker(gen int64) {
+// cause (when non-nil, e.g. a scanner over-size frame) is surfaced on the
+// error frames instead of the generic "worker exited".
+func (d *Driver) shutdownWorker(gen int64, cause error) {
 	d.mu.Lock()
 	if gen != d.generation {
 		// A superseded worker's read loop must not tear down the current one.
@@ -723,9 +779,13 @@ func (d *Driver) shutdownWorker(gen int64) {
 		close(d.ready)
 	}
 	d.mu.Unlock()
+	msg := "worker exited"
+	if cause != nil {
+		msg = "worker exited: " + cause.Error()
+	}
 	for _, ch := range pending {
 		select {
-		case ch <- &workerEvent{Type: frameError, Message: "worker exited"}:
+		case ch <- &workerEvent{Type: frameError, Message: msg}:
 		default:
 		}
 	}

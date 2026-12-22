@@ -231,6 +231,56 @@ func TestClient_EstablishSession_HarnessMismatchFallsBackToNew(t *testing.T) {
 	_ = outWriter.Close()
 }
 
+// TestClient_OverSizeFrameSurfacesError pins the scanner over-size path: an
+// ACP frame larger than maxHarnessLine must surface as a turn error, not be
+// silently dropped (the turn would otherwise hang or exit early without text).
+func TestClient_OverSizeFrameSurfacesError(t *testing.T) {
+	old := maxHarnessLine
+	maxHarnessLine = 1024
+	t.Cleanup(func() { maxHarnessLine = old })
+
+	inReader, inWriter := io.Pipe()
+	outReader, outWriter := io.Pipe()
+	client := NewClient(outWriter, inReader)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.Prompt(context.Background(), "sess-1", "hi", TurnCallbacks{})
+		done <- err
+	}()
+
+	// Consume whatever the client writes (the session/prompt request), but
+	// never answer it. Instead send a frame that exceeds the (shrunk) max line
+	// while Prompt is waiting: the read loop hits the scanner limit, sets
+	// client.err, and Prompt must surface it rather than hang.
+	go func() {
+		sc := bufio.NewScanner(outReader)
+		for sc.Scan() {
+			// drain
+		}
+	}()
+	time.Sleep(30 * time.Millisecond)
+	// Just past the scanner's 64KB initial buffer: the read loop consumes the
+	// whole frame, trips ErrTooLong against the shrunk maxHarnessLine, and
+	// surfaces it. A much larger write would wedge the io.Pipe because the
+	// scanner stops reading as soon as it errors.
+	go func() {
+		_, _ = inWriter.Write([]byte(strings.Repeat("a", 64*1024+1) + "\n"))
+	}()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("over-size frame was silently dropped; Prompt returned nil error")
+		}
+		if !strings.Contains(err.Error(), "reading harness stdout") {
+			t.Fatalf("error = %v, want scanner/reading error", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Prompt did not return after over-size frame")
+	}
+}
+
 func TestClient_Prompt_EmitUsage(t *testing.T) {
 	client, proc := startShimClient(t, "emit-usage")
 	defer proc.Close()
@@ -605,10 +655,12 @@ func TestClient_Coalesce_BoundaryFlushOnToolCall(t *testing.T) {
 
 	chunksMu.Lock()
 	defer chunksMu.Unlock()
+	// A tool call is a real boundary (text before it is flushed before the
+	// call), but tool_call_update and usage_update are interleaved
+	// notifications: they must not split the text run that follows.
 	want := []string{
 		"I will check the file.",
-		"The file has 3 lines.",
-		"All done.",
+		"The file has 3 lines.All done.",
 	}
 	if len(chunks) != len(want) {
 		t.Fatalf("expected %d chunks, got %d: %v", len(want), len(chunks), chunks)
@@ -664,6 +716,80 @@ func TestClient_Coalesce_BoundaryFlushAtTurnEnd(t *testing.T) {
 	want := "Single part across multiple streaming deltas."
 	if chunks[0] != want {
 		t.Errorf("expected %q, got %q", want, chunks[0])
+	}
+}
+
+// TestClient_Coalesce_LongStreamInterleavedNonTextUnsplit pins the
+// garbled-streamed-output fix: a long answer streamed in many small deltas
+// with usage/thought/tool updates interleaved must still be delivered as ONE
+// byte-exact contiguous run (no mid-word or mid-run split from the non-text
+// notifications).
+func TestClient_Coalesce_LongStreamInterleavedNonTextUnsplit(t *testing.T) {
+	client, harness, cleanup := newPipeMockHarness(t)
+	defer cleanup()
+
+	var (
+		chunksMu sync.Mutex
+		chunks   []string
+	)
+	callbacks := TurnCallbacks{
+		OnChunk: func(text string) error {
+			chunksMu.Lock()
+			chunks = append(chunks, text)
+			chunksMu.Unlock()
+			return nil
+		},
+	}
+
+	want := "The quick brown fox jumps over the lazy dog. The five boxing wizards jump quickly. " +
+		"Pack my box with five dozen liquor jugs. Meanwhile the duplicitous giraffe quietly " +
+		"observed every tumbling acrobat from behind the curtain."
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, id := harness.readRequest()
+		// Stream the long run in small, mid-word-cutting deltas.
+		parts := splitForTest(want, []int{7, 3, 13, 1, 9, 24, 2, 17, 5, 11, 6, 19, 4, 22, 8})
+		for i, p := range parts {
+			// Interleave non-text notifications between deltas: usage, thought,
+			// session info, and a tool-call update that is not a boundary.
+			if i%3 == 1 {
+				harness.sendUpdate("sess-1", map[string]any{
+					"sessionUpdate": "usage_update",
+					"used":          100 + i,
+				})
+			}
+			if i%4 == 2 {
+				harness.sendUpdate("sess-1", map[string]any{
+					"sessionUpdate": "agent_thought_chunk",
+					"content": map[string]any{
+						"type": "text",
+						"text": "hmm",
+					},
+				})
+			}
+			harness.sendChunk("sess-1", p)
+		}
+		harness.sendPromptResponse(id, "end_turn")
+	}()
+
+	res, err := client.Prompt(context.Background(), "sess-1", "long answer please", callbacks)
+	if err != nil {
+		t.Fatalf("Prompt failed: %v", err)
+	}
+	if res.StopReason != "end_turn" {
+		t.Errorf("expected end_turn, got %s", res.StopReason)
+	}
+	<-done
+
+	chunksMu.Lock()
+	defer chunksMu.Unlock()
+	if len(chunks) != 1 {
+		t.Fatalf("expected 1 contiguous chunk, got %d: %v", len(chunks), chunks)
+	}
+	if chunks[0] != want {
+		t.Errorf("byte-exact delivery failed\ngot  %q\nwant %q", chunks[0], want)
 	}
 }
 
@@ -1176,4 +1302,29 @@ func TestClient_ToolCallEventsAndFlushOrder(t *testing.T) {
 			t.Errorf("event[%d] = %q, want %q", i, events[i], want)
 		}
 	}
+}
+
+// splitForTest partitions s into chunks of the given lengths (skipping
+// non-positive lengths).
+func splitForTest(s string, lengths []int) []string {
+	var out []string
+	pos := 0
+	for _, n := range lengths {
+		if n <= 0 {
+			continue
+		}
+		if pos >= len(s) {
+			break
+		}
+		end := pos + n
+		if end > len(s) {
+			end = len(s)
+		}
+		out = append(out, s[pos:end])
+		pos = end
+	}
+	if pos < len(s) {
+		out = append(out, s[pos:])
+	}
+	return out
 }

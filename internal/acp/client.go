@@ -86,6 +86,11 @@ func (t *activeTurn) closeAndFlush() error {
 }
 
 // Client implements a bidirectional ACP JSON-RPC client over stdio.
+// maxHarnessLine bounds a single ACP frame read from the harness stdout. The
+// default is large (64MB); an over-size frame is an error surfaced to the turn,
+// not a silent drop, and tests may shrink this to exercise that path cheaply.
+var maxHarnessLine = 64 * 1024 * 1024
+
 type Client struct {
 	stdin     io.WriteCloser
 	stdout    io.ReadCloser
@@ -143,8 +148,7 @@ func NewClient(stdin io.WriteCloser, stdout io.ReadCloser) *Client {
 
 func (c *Client) readLoop() {
 	scanner := bufio.NewScanner(c.stdout)
-	buf := make([]byte, 64*1024)
-	scanner.Buffer(buf, 10*1024*1024) // 10MB max line buffer
+	scanner.Buffer(make([]byte, 0, 64*1024), maxHarnessLine)
 
 	for scanner.Scan() {
 		line := scanner.Bytes()
@@ -500,7 +504,6 @@ func (c *Client) handleIncomingNotification(line []byte) {
 
 	if notif.Method != MethodSessionUpdate {
 		if turn := c.activeTurnRef(); turn != nil {
-			_ = turn.flush()
 			if turn.callbacks.OnWarning != nil {
 				_ = turn.callbacks.OnWarning("unmapped acp notification: " + notif.Method)
 			}
@@ -534,10 +537,6 @@ func (c *Client) handleIncomingNotification(line []byte) {
 		return
 	}
 
-	if update.SessionUpdate != UpdateKindAgentMessageChunk {
-		_ = turn.flush()
-	}
-
 	switch update.SessionUpdate {
 	case UpdateKindAgentMessageChunk:
 		var content struct {
@@ -556,6 +555,10 @@ func (c *Client) handleIncomingNotification(line []byte) {
 		}
 
 	case UpdateKindToolCall:
+		// The text run before a tool call is complete: flush it so the D112
+		// stream delivers the text before the tool call (ordering, not
+		// coalescing - the run itself is not split).
+		_ = turn.flush()
 		var raw rawToolUpdate
 		if err := json.Unmarshal(params.Update, &raw); err == nil {
 			if turn.callbacks.OnToolCall != nil {
