@@ -56,10 +56,23 @@ func (t *activeTurn) appendText(text string) {
 		return
 	}
 	if t.pendingSep {
+		// While the separator is pending, trim leading newlines from each
+		// delta. A delta that is only newlines is skipped and the separator
+		// stays pending; the first delta with real text emits "\n\n" plus the
+		// trimmed text and clears it. This keeps the join at exactly one blank
+		// line even when the model splits the newlines across deltas, and
+		// never emits a dangling separator for a run that turns out to be only
+		// newlines.
+		stripped := strings.TrimLeft(text, "\n")
+		if stripped == "" {
+			return
+		}
 		t.textBuf.WriteString("\n\n")
+		t.textBuf.WriteString(stripped)
 		t.pendingSep = false
+	} else {
+		t.textBuf.WriteString(text)
 	}
-	t.textBuf.WriteString(text)
 	t.emittedText = true
 }
 
