@@ -968,6 +968,124 @@ func TestClient_PostToolTextStartsWithNewlineNormalizesJoin(t *testing.T) {
 	}
 }
 
+// TestClient_EmptyDeltaAfterToolCallKeepsSeparator pins the first blocking
+// case: an empty delta after a tool call must not consume pendingSep, so the
+// next text delta still joins with exactly one blank line.
+func TestClient_EmptyDeltaAfterToolCallKeepsSeparator(t *testing.T) {
+	client, harness, cleanup := newPipeMockHarness(t)
+	defer cleanup()
+
+	var (
+		chunksMu sync.Mutex
+		chunks   []string
+	)
+	callbacks := TurnCallbacks{
+		OnChunk: func(text string) error {
+			chunksMu.Lock()
+			chunks = append(chunks, text)
+			chunksMu.Unlock()
+			return nil
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, id := harness.readRequest()
+		harness.sendChunk("sess-1", "I will check ")
+		harness.sendChunk("sess-1", "the logs.")
+		harness.sendUpdate("sess-1", map[string]any{
+			"sessionUpdate": "tool_call",
+			"toolCallId":    "call-1",
+			"title":         "Bash",
+		})
+		harness.sendUpdate("sess-1", map[string]any{
+			"sessionUpdate": "tool_call_update",
+			"toolCallId":    "call-1",
+			"status":        "completed",
+		})
+		// Empty delta first: the separator must NOT be lost.
+		harness.sendChunk("sess-1", "")
+		harness.sendChunk("sess-1", "Done.")
+		harness.sendPromptResponse(id, "end_turn")
+	}()
+
+	if _, err := client.Prompt(context.Background(), "sess-1", "tail logs", callbacks); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	<-done
+
+	chunksMu.Lock()
+	defer chunksMu.Unlock()
+	joined := ""
+	for _, c := range chunks {
+		joined += c
+	}
+	want := "I will check the logs.\n\nDone."
+	if joined != want {
+		t.Fatalf("joined = %q, want %q (empty delta must not lose the separator)", joined, want)
+	}
+}
+
+// TestClient_SplitNewlinesAcrossDeltasSingleBlankLine pins the second blocking
+// case: newlines split across two deltas after a tool call join as exactly one
+// blank line, not three.
+func TestClient_SplitNewlinesAcrossDeltasSingleBlankLine(t *testing.T) {
+	client, harness, cleanup := newPipeMockHarness(t)
+	defer cleanup()
+
+	var (
+		chunksMu sync.Mutex
+		chunks   []string
+	)
+	callbacks := TurnCallbacks{
+		OnChunk: func(text string) error {
+			chunksMu.Lock()
+			chunks = append(chunks, text)
+			chunksMu.Unlock()
+			return nil
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, id := harness.readRequest()
+		harness.sendChunk("sess-1", "I will check ")
+		harness.sendChunk("sess-1", "the logs.")
+		harness.sendUpdate("sess-1", map[string]any{
+			"sessionUpdate": "tool_call",
+			"toolCallId":    "call-1",
+			"title":         "Bash",
+		})
+		harness.sendUpdate("sess-1", map[string]any{
+			"sessionUpdate": "tool_call_update",
+			"toolCallId":    "call-1",
+			"status":        "completed",
+		})
+		// Newlines split across two deltas: exactly one blank line.
+		harness.sendChunk("sess-1", "\n")
+		harness.sendChunk("sess-1", "\nDone.")
+		harness.sendPromptResponse(id, "end_turn")
+	}()
+
+	if _, err := client.Prompt(context.Background(), "sess-1", "tail logs", callbacks); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	<-done
+
+	chunksMu.Lock()
+	defer chunksMu.Unlock()
+	joined := ""
+	for _, c := range chunks {
+		joined += c
+	}
+	want := "I will check the logs.\n\nDone."
+	if joined != want {
+		t.Fatalf("joined = %q, want %q (split newlines must yield one blank line)", joined, want)
+	}
+}
+
 func TestClient_Coalesce_PerTurnResetNoBleed(t *testing.T) {
 	client, harness, cleanup := newPipeMockHarness(t)
 	defer cleanup()

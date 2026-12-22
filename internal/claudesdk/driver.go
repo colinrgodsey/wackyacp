@@ -455,22 +455,29 @@ func (d *Driver) deliverEvent(ev *workerEvent) {
 		// delta of the next text run is prefixed with a part separator so the
 		// CLI does not run "check the logs" and "found 3 errors" together.
 		sep := d.pendingSep[ev.ID]
-		delete(d.pendingSep, ev.ID)
 		d.mu.Unlock()
 		if ev.Text == "" {
+			// Keep pendingSep across an empty delta.
 			return
 		}
-		if sep && cbs.OnChunk != nil {
-			// Normalize the join: the separator itself is one blank line, and
-			// any leading newlines on the first delta of the new run are
-			// stripped so there is exactly one blank line between text runs
-			// (not three, not none).
+		if sep {
+			// While the separator is pending, trim leading newlines from each
+			// delta. A delta that is only newlines is skipped and the
+			// separator stays pending; the first delta with real text emits
+			// "\n\n" plus the trimmed text and clears it. This keeps the join
+			// at exactly one blank line even when the model splits the
+			// newlines across deltas, and never emits a dangling separator for
+			// a run that turns out to be only newlines.
 			stripped := strings.TrimLeft(ev.Text, "\n")
-			_ = cbs.OnChunk("\n\n")
-			if stripped != "" {
+			if stripped == "" {
+				return
+			}
+			if cbs.OnChunk != nil {
+				_ = cbs.OnChunk("\n\n")
 				_ = cbs.OnChunk(stripped)
 			}
 			d.mu.Lock()
+			delete(d.pendingSep, ev.ID)
 			d.hasText[ev.ID] = true
 			d.mu.Unlock()
 			return

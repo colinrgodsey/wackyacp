@@ -121,6 +121,28 @@ func TestHelperFakeWorker(t *testing.T) {
 				out(workerEvent{Type: frameResult, ID: reqID, SessionID: sid,
 					StopReason: "end_turn", Usage: &usageFrame{InputTokens: 1, OutputTokens: 2, TotalTokens: 3}})
 				os.Exit(0)
+			case "sep-empty":
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: "I will check "})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: "the logs."})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindToolCall, CallID: "call-sep-empty", ToolName: "Bash", ArgsSummary: "ls"})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindToolUpdate, CallID: "call-sep-empty", Status: "completed"})
+				// Empty delta first: the separator must NOT be lost.
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: ""})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: "Done."})
+				out(workerEvent{Type: frameResult, ID: reqID, SessionID: sid,
+					StopReason: "end_turn", Usage: &usageFrame{InputTokens: 1, OutputTokens: 2, TotalTokens: 3}})
+				os.Exit(0)
+			case "sep-split":
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: "I will check "})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: "the logs."})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindToolCall, CallID: "call-sep-split", ToolName: "Bash", ArgsSummary: "ls"})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindToolUpdate, CallID: "call-sep-split", Status: "completed"})
+				// Newlines split across two deltas: exactly one blank line.
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: "\n"})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: "\nDone."})
+				out(workerEvent{Type: frameResult, ID: reqID, SessionID: sid,
+					StopReason: "end_turn", Usage: &usageFrame{InputTokens: 1, OutputTokens: 2, TotalTokens: 3}})
+				os.Exit(0)
 			case "multi":
 				turn++
 				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: fmt.Sprintf("turn-%d", turn)})
@@ -395,6 +417,52 @@ func TestDriver_PostToolTextStartsWithNewlineNormalizesJoin(t *testing.T) {
 	want := "I will check the logs.\n\nDone, 3 errors found."
 	if joined != want {
 		t.Fatalf("joined = %q, want exactly one blank line %q", joined, want)
+	}
+}
+
+// TestDriver_EmptyDeltaAfterToolCallKeepsSeparator pins the first blocking
+// case: an empty delta after a tool call must not consume pendingSep, so the
+// next text delta still joins with exactly one blank line.
+func TestDriver_EmptyDeltaAfterToolCallKeepsSeparator(t *testing.T) {
+	d := newTestDriver(t, "sep-empty", "")
+
+	var chunks []string
+	cbs := acp.TurnCallbacks{
+		OnChunk: func(text string) error { chunks = append(chunks, text); return nil },
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := d.Prompt(ctx, "", "tail logs", cbs); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	joined := strings.Join(chunks, "")
+	want := "I will check the logs.\n\nDone."
+	if joined != want {
+		t.Fatalf("joined = %q, want %q (empty delta must not lose the separator)", joined, want)
+	}
+}
+
+// TestDriver_SplitNewlinesAcrossDeltasSingleBlankLine pins the second blocking
+// case: newlines split across two deltas after a tool call join as exactly one
+// blank line, not three.
+func TestDriver_SplitNewlinesAcrossDeltasSingleBlankLine(t *testing.T) {
+	d := newTestDriver(t, "sep-split", "")
+
+	var chunks []string
+	cbs := acp.TurnCallbacks{
+		OnChunk: func(text string) error { chunks = append(chunks, text); return nil },
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := d.Prompt(ctx, "", "tail logs", cbs); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	joined := strings.Join(chunks, "")
+	want := "I will check the logs.\n\nDone."
+	if joined != want {
+		t.Fatalf("joined = %q, want %q (split newlines must yield one blank line)", joined, want)
 	}
 }
 
