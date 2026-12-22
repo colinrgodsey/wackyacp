@@ -439,8 +439,8 @@ func isClosed(ch chan struct{}) bool {
 func (d *Driver) deliverEvent(ev *workerEvent) {
 	d.mu.Lock()
 	cbs := d.callbacks[ev.ID]
-	d.mu.Unlock()
 	if cbs == nil {
+		d.mu.Unlock()
 		return
 	}
 	switch ev.Kind {
@@ -453,6 +453,11 @@ func (d *Driver) deliverEvent(ev *workerEvent) {
 			}
 			buf.WriteString(ev.Text)
 		}
+		d.mu.Unlock()
+		return
+	}
+	d.mu.Unlock()
+	switch ev.Kind {
 	case kindWarning:
 		// Flush pending text before a warning so the operator sees the run up
 		// to the warning, then warn. A warning is a real boundary.
@@ -490,13 +495,16 @@ func (d *Driver) deliverEvent(ev *workerEvent) {
 // flushPendingText delivers any buffered text for a turn and removes the buffer.
 // Called at real boundaries; the ACP equivalent is activeTurn.flush.
 func (d *Driver) flushPendingText(id int64, cbs *acp.TurnCallbacks) {
+	d.mu.Lock()
 	buf := d.pendingText[id]
 	if buf == nil || buf.Len() == 0 {
 		delete(d.pendingText, id)
+		d.mu.Unlock()
 		return
 	}
 	text := buf.String()
 	delete(d.pendingText, id)
+	d.mu.Unlock()
 	if cbs != nil && cbs.OnChunk != nil {
 		_ = cbs.OnChunk(text)
 	}
@@ -764,9 +772,6 @@ func (d *Driver) shutdownWorker(gen int64, cause error) {
 		d.mu.Unlock()
 		return
 	}
-	if !isClosed(d.gone) {
-		close(d.gone)
-	}
 	pending := d.pending
 	d.pending = make(map[int64]chan *workerEvent)
 	d.callbacks = make(map[int64]*acp.TurnCallbacks)
@@ -778,7 +783,13 @@ func (d *Driver) shutdownWorker(gen int64, cause error) {
 		d.readyErr = errors.New("claudesdk: worker exited before ready")
 		close(d.ready)
 	}
-	d.mu.Unlock()
+	// Deliver the terminal frameError to every pending turn BEFORE closing gone:
+	// runTurn selects on both the result channel and goneSignal, and a turn that
+	// wakes on goneSignal drains its channel for the error cause. Closing gone
+	// first would let that drain race the non-blocking send and read an empty
+	// channel, losing the scanner cause (e.g. over-size frame) under load. All
+	// of it is under d.mu: startWorker writes d.gone and d.generation under the
+	// same lock, so close(gone) must not escape it.
 	msg := "worker exited"
 	if cause != nil {
 		msg = "worker exited: " + cause.Error()
@@ -789,6 +800,10 @@ func (d *Driver) shutdownWorker(gen int64, cause error) {
 		default:
 		}
 	}
+	if !isClosed(d.gone) {
+		close(d.gone)
+	}
+	d.mu.Unlock()
 }
 
 // newSessionID mints an RFC 4122 v4 UUID, the shape the SDK requires for a
