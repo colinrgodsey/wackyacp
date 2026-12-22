@@ -90,6 +90,10 @@ type Driver struct {
 	enc        *json.Encoder
 	pending    map[int64]chan *workerEvent
 	callbacks  map[int64]*acp.TurnCallbacks
+	// hasText marks turns that have delivered at least one text delta. The
+	// part separator is gated on it so a reply that opens with a tool call does
+	// not begin with blank lines.
+	hasText map[int64]bool
 	// pendingSep marks a turn whose next text delta must be preceded by a
 	// blank-line part separator (a tool call just happened, so the next text
 	// run is a new part). Text deltas are never buffered - live streaming stays.
@@ -135,6 +139,7 @@ func New(cfg Config) (*Driver, error) {
 		persisted:     cfg.SessionID != "",
 		pending:       make(map[int64]chan *workerEvent),
 		callbacks:     make(map[int64]*acp.TurnCallbacks),
+		hasText:       make(map[int64]bool),
 		pendingSep:    make(map[int64]bool),
 		ready:         make(chan struct{}),
 		gone:          make(chan struct{}),
@@ -456,6 +461,9 @@ func (d *Driver) deliverEvent(ev *workerEvent) {
 		}
 		if cbs.OnChunk != nil && ev.Text != "" {
 			_ = cbs.OnChunk(ev.Text)
+			d.mu.Lock()
+			d.hasText[ev.ID] = true
+			d.mu.Unlock()
 		}
 	case kindWarning:
 		d.mu.Unlock()
@@ -473,9 +481,13 @@ func (d *Driver) deliverEvent(ev *workerEvent) {
 				Seq:         d.seq,
 			})
 		}
-		// The next text run after this tool call is a new part.
+		// The next text run after this tool call is a new part - but only when
+		// the turn already delivered text; a reply opening with a tool call
+		// must not begin with blank lines.
 		d.mu.Lock()
-		d.pendingSep[ev.ID] = true
+		if d.hasText[ev.ID] {
+			d.pendingSep[ev.ID] = true
+		}
 		d.mu.Unlock()
 	case kindToolUpdate:
 		d.mu.Unlock()
@@ -517,6 +529,7 @@ func (d *Driver) deliverResult(ev *workerEvent) {
 	ch := d.pending[ev.ID]
 	delete(d.pending, ev.ID)
 	delete(d.callbacks, ev.ID)
+	delete(d.hasText, ev.ID)
 	delete(d.pendingSep, ev.ID)
 	d.mu.Unlock()
 	if ch != nil {
@@ -700,6 +713,7 @@ func (d *Driver) forgetRequest(id int64) {
 	d.mu.Lock()
 	delete(d.pending, id)
 	delete(d.callbacks, id)
+	delete(d.hasText, id)
 	delete(d.pendingSep, id)
 	d.mu.Unlock()
 }

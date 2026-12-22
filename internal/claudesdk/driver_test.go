@@ -103,6 +103,13 @@ func TestHelperFakeWorker(t *testing.T) {
 				out(workerEvent{Type: frameResult, ID: reqID, SessionID: sid,
 					StopReason: "end_turn", Usage: &usageFrame{InputTokens: 1, OutputTokens: 2, TotalTokens: 3}})
 				os.Exit(0)
+			case "sep-first":
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindToolCall, CallID: "call-sep-first", ToolName: "Bash", ArgsSummary: "ls"})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindToolUpdate, CallID: "call-sep-first", Status: "completed"})
+				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: "Output is here."})
+				out(workerEvent{Type: frameResult, ID: reqID, SessionID: sid,
+					StopReason: "end_turn", Usage: &usageFrame{InputTokens: 1, OutputTokens: 2, TotalTokens: 3}})
+				os.Exit(0)
 			case "multi":
 				turn++
 				out(workerEvent{Type: frameEvent, ID: reqID, Kind: kindText, Text: fmt.Sprintf("turn-%d", turn)})
@@ -328,6 +335,32 @@ func TestDriver_TextToolTextSeparatesParts(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("no standalone \\n\\n separator chunk in %q", chunks)
+	}
+}
+
+// TestDriver_ToolCallFirstNoLeadingSeparator pins the hasText gate: a reply
+// opening with a tool call must not start with a blank-line separator.
+func TestDriver_ToolCallFirstNoLeadingSeparator(t *testing.T) {
+	d := newTestDriver(t, "sep-first", "")
+
+	var chunks []string
+	cbs := acp.TurnCallbacks{
+		OnChunk: func(text string) error { chunks = append(chunks, text); return nil },
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := d.Prompt(ctx, "", "ls", cbs); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	joined := strings.Join(chunks, "")
+	if joined != "Output is here." {
+		t.Fatalf("joined = %q, want no leading separator 'Output is here.'", joined)
+	}
+	for _, c := range chunks {
+		if c == "\n\n" {
+			t.Fatalf("found leading \\n\\n separator chunk in %q", chunks)
+		}
 	}
 }
 

@@ -35,6 +35,10 @@ type activeTurn struct {
 	usage     UsageMetrics
 	mu        sync.Mutex
 	textBuf   strings.Builder
+	// emittedText is set once any text has been appended this turn. It gates
+	// the part separator: a turn that opens with a tool call must not start
+	// with blank lines, so the separator is only added after text was emitted.
+	emittedText bool
 	// pendingSep marks that the next text run after a tool call is a new part
 	// and must be preceded by a blank-line separator.
 	pendingSep bool
@@ -56,6 +60,7 @@ func (t *activeTurn) appendText(text string) {
 		t.pendingSep = false
 	}
 	t.textBuf.WriteString(text)
+	t.emittedText = true
 }
 
 func (t *activeTurn) flushInternal(closeTurn bool) error {
@@ -575,7 +580,11 @@ func (c *Client) handleIncomingNotification(line []byte) {
 			}
 		}
 		turn.mu.Lock()
-		turn.pendingSep = true
+		// Only separate when there is text before the call; a reply that opens
+		// with a tool call must not begin with blank lines.
+		if turn.emittedText {
+			turn.pendingSep = true
+		}
 		turn.mu.Unlock()
 
 	case UpdateKindToolCallUpdate:

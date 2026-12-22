@@ -856,6 +856,60 @@ func TestClient_TextToolTextSeparatesParts(t *testing.T) {
 	}
 }
 
+// TestClient_ToolCallFirstNoLeadingSeparator pins the emittedText gate: a reply
+// that opens with a tool call (no text before it) must not begin with a blank-line separator.
+func TestClient_ToolCallFirstNoLeadingSeparator(t *testing.T) {
+	client, harness, cleanup := newPipeMockHarness(t)
+	defer cleanup()
+
+	var (
+		chunksMu sync.Mutex
+		chunks   []string
+	)
+	callbacks := TurnCallbacks{
+		OnChunk: func(text string) error {
+			chunksMu.Lock()
+			chunks = append(chunks, text)
+			chunksMu.Unlock()
+			return nil
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, id := harness.readRequest()
+		// No text before the tool call.
+		harness.sendUpdate("sess-1", map[string]any{
+			"sessionUpdate": "tool_call",
+			"toolCallId":    "call-1",
+			"title":         "Bash",
+		})
+		harness.sendUpdate("sess-1", map[string]any{
+			"sessionUpdate": "tool_call_update",
+			"toolCallId":    "call-1",
+			"status":        "completed",
+		})
+		harness.sendChunk("sess-1", "Done, 3 errors found.")
+		harness.sendPromptResponse(id, "end_turn")
+	}()
+
+	if _, err := client.Prompt(context.Background(), "sess-1", "tail logs", callbacks); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	<-done
+
+	chunksMu.Lock()
+	defer chunksMu.Unlock()
+	joined := ""
+	for _, c := range chunks {
+		joined += c
+	}
+	if joined != "Done, 3 errors found." {
+		t.Fatalf("joined = %q, want no leading separator 'Done, 3 errors found.'", joined)
+	}
+}
+
 func TestClient_Coalesce_PerTurnResetNoBleed(t *testing.T) {
 	client, harness, cleanup := newPipeMockHarness(t)
 	defer cleanup()
