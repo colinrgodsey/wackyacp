@@ -910,6 +910,64 @@ func TestClient_ToolCallFirstNoLeadingSeparator(t *testing.T) {
 	}
 }
 
+// TestClient_PostToolTextStartsWithNewlineNormalizesJoin pins the separator
+// normalization: when the post-tool text itself begins with "\n\n", the join
+// must still be exactly one blank line between the runs, not three.
+func TestClient_PostToolTextStartsWithNewlineNormalizesJoin(t *testing.T) {
+	client, harness, cleanup := newPipeMockHarness(t)
+	defer cleanup()
+
+	var (
+		chunksMu sync.Mutex
+		chunks   []string
+	)
+	callbacks := TurnCallbacks{
+		OnChunk: func(text string) error {
+			chunksMu.Lock()
+			chunks = append(chunks, text)
+			chunksMu.Unlock()
+			return nil
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, id := harness.readRequest()
+		harness.sendChunk("sess-1", "I will check ")
+		harness.sendChunk("sess-1", "the logs.")
+		harness.sendUpdate("sess-1", map[string]any{
+			"sessionUpdate": "tool_call",
+			"toolCallId":    "call-1",
+			"title":         "Bash",
+		})
+		harness.sendUpdate("sess-1", map[string]any{
+			"sessionUpdate": "tool_call_update",
+			"toolCallId":    "call-1",
+			"status":        "completed",
+		})
+		// Post-tool text starts with \n\n.
+		harness.sendChunk("sess-1", "\n\nDone, 3 errors found.")
+		harness.sendPromptResponse(id, "end_turn")
+	}()
+
+	if _, err := client.Prompt(context.Background(), "sess-1", "tail logs", callbacks); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+	<-done
+
+	chunksMu.Lock()
+	defer chunksMu.Unlock()
+	joined := ""
+	for _, c := range chunks {
+		joined += c
+	}
+	want := "I will check the logs.\n\nDone, 3 errors found."
+	if joined != want {
+		t.Fatalf("joined = %q, want exactly one blank line %q", joined, want)
+	}
+}
+
 func TestClient_Coalesce_PerTurnResetNoBleed(t *testing.T) {
 	client, harness, cleanup := newPipeMockHarness(t)
 	defer cleanup()

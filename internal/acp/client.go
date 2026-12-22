@@ -56,10 +56,16 @@ func (t *activeTurn) appendText(text string) {
 		return
 	}
 	if t.pendingSep {
+		// Normalize the join: the separator is one blank line, and any
+		// leading newlines on the first delta of the new run are stripped so
+		// there is exactly one blank line between text runs (not three, not
+		// none).
 		t.textBuf.WriteString("\n\n")
+		t.textBuf.WriteString(strings.TrimLeft(text, "\n"))
 		t.pendingSep = false
+	} else {
+		t.textBuf.WriteString(text)
 	}
-	t.textBuf.WriteString(text)
 	t.emittedText = true
 }
 

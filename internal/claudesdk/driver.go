@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -456,10 +457,25 @@ func (d *Driver) deliverEvent(ev *workerEvent) {
 		sep := d.pendingSep[ev.ID]
 		delete(d.pendingSep, ev.ID)
 		d.mu.Unlock()
-		if sep && cbs.OnChunk != nil {
-			_ = cbs.OnChunk("\n\n")
+		if ev.Text == "" {
+			return
 		}
-		if cbs.OnChunk != nil && ev.Text != "" {
+		if sep && cbs.OnChunk != nil {
+			// Normalize the join: the separator itself is one blank line, and
+			// any leading newlines on the first delta of the new run are
+			// stripped so there is exactly one blank line between text runs
+			// (not three, not none).
+			stripped := strings.TrimLeft(ev.Text, "\n")
+			_ = cbs.OnChunk("\n\n")
+			if stripped != "" {
+				_ = cbs.OnChunk(stripped)
+			}
+			d.mu.Lock()
+			d.hasText[ev.ID] = true
+			d.mu.Unlock()
+			return
+		}
+		if cbs.OnChunk != nil {
 			_ = cbs.OnChunk(ev.Text)
 			d.mu.Lock()
 			d.hasText[ev.ID] = true
