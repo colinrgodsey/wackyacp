@@ -455,7 +455,8 @@ func (s *Server) CreateScratchpad(ctx context.Context, req *agentv1.CreateScratc
 	if len(data) > 0 {
 		entry, err = agent.CreateBinaryScratchpad(agentDir, data, createdBy, req.GetMimeType())
 	} else {
-		entry, err = agent.CreateScratchpad(agentDir, text, createdBy)
+		// Pass the request's choice through: expand_macros is off unless the caller asked.
+		entry, err = agent.CreateScratchpad(agentDir, text, createdBy, req.GetExpandMacros())
 	}
 	if err != nil {
 		return nil, err

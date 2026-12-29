@@ -47,7 +47,8 @@ func (d *Driver) scratchpadTool(name string, args map[string]any) (string, error
 		if text == "" {
 			return "", fmt.Errorf("create_scratchpad needs non-empty text")
 		}
-		entry, err := agent.CreateScratchpad(d.cfg.AgentFolder, text, stringOr(stringArg(args, "createdBy"), "claude-sdk"))
+		// The tool joins entries without reading them, so it fills macros in (wackypub D28).
+		entry, err := agent.CreateScratchpad(d.cfg.AgentFolder, text, stringOr(stringArg(args, "createdBy"), "claude-sdk"), true)
 		if err != nil {
 			return "", err
 		}
