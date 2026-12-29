@@ -751,11 +751,38 @@ func TestD112_Scratchpad_FullLifecycle(t *testing.T) {
 		t.Errorf("unexpected paginated text: %q", getPagedResp.GetText())
 	}
 
-	// 4. Create second entry with macro referencing entry1 (D90 macro expansion)
+	// 4. Create second entry with macro referencing entry1 (D90 macro expansion). Filling
+	// macros in has to be asked for: with expand_macros unset the text is stored as written.
 	macroText := fmt.Sprintf("prefix\n<SCRATCHPAD_DATA id=\"%s\" skip_lines=\"1\" num_lines=\"1\" />\nsuffix\n", entry1.GetEntryId())
-	createMacroResp, err := client.CreateScratchpad(ctx, &agentv1.CreateScratchpadRequest{
+	createRawMacroResp, err := client.CreateScratchpad(ctx, &agentv1.CreateScratchpadRequest{
 		AgentId: "testagent",
 		Text:    macroText,
+	})
+	if err != nil {
+		t.Fatalf("CreateScratchpad with macro (macros off) failed: %v", err)
+	}
+	getRawMacroResp, err := client.GetScratchpad(ctx, &agentv1.GetScratchpadRequest{
+		AgentId: "testagent",
+		EntryId: createRawMacroResp.GetEntry().GetEntryId(),
+	})
+	if err != nil {
+		t.Fatalf("GetScratchpad macro entry (macros off) failed: %v", err)
+	}
+	if getRawMacroResp.GetText() != macroText {
+		t.Errorf("expand_macros unset should store the text as written, want %q got %q", macroText, getRawMacroResp.GetText())
+	}
+	// Drop the throwaway entry so the entry counts below stay at two.
+	if _, err := client.DeleteScratchpad(ctx, &agentv1.DeleteScratchpadRequest{
+		AgentId: "testagent",
+		EntryId: createRawMacroResp.GetEntry().GetEntryId(),
+	}); err != nil {
+		t.Fatalf("DeleteScratchpad of the raw macro entry failed: %v", err)
+	}
+
+	createMacroResp, err := client.CreateScratchpad(ctx, &agentv1.CreateScratchpadRequest{
+		AgentId:      "testagent",
+		Text:         macroText,
+		ExpandMacros: true,
 	})
 	if err != nil {
 		t.Fatalf("CreateScratchpad with macro failed: %v", err)

@@ -156,8 +156,12 @@ func TestHelperFakeWorker(t *testing.T) {
 				out(workerEvent{Type: frameResult, ID: reqID, SessionID: sid,
 					StopReason: fmt.Sprintf("snapshot=%v", snapshot)})
 			case "scratchpad":
+				text := os.Getenv("WACKYACP_FAKE_SCRATCHPAD_TEXT")
+				if text == "" {
+					text = "deposited by claude"
+				}
 				out(workerEvent{Type: frameToolRequest, RequestID: 1, Name: "create_scratchpad",
-					Args: map[string]any{"text": "deposited by claude", "createdBy": "unit-test"}})
+					Args: map[string]any{"text": text, "createdBy": "unit-test"}})
 			case "model":
 				if v, ok := frame["model"]; ok {
 					out(workerEvent{Type: frameResult, ID: reqID, SessionID: sid, StopReason: "model=" + fmt.Sprint(v)})
@@ -751,4 +755,43 @@ func longStreamText() string {
 		"Pack my box with five dozen liquor jugs. Wow, the quick brown fox jumped over the fence, " +
 		"and thereby won a marvellous prize for the cat! Meanwhile the duplicitous giraffe quietly " +
 		"observed every tumbling acrobat from behind the curtain."
+}
+
+// The bridged agent's create_scratchpad tool joins entries: it asks wackypub for macro
+// filling explicitly, so text holding a macro arrives joined, not literal.
+func TestDriverScratchpadToolJoinsEntries(t *testing.T) {
+	d := newTestDriver(t, "scratchpad", "")
+
+	seed, err := agent.CreateScratchpad(d.cfg.AgentFolder, "JOINED-PART", "test", false)
+	if err != nil {
+		t.Fatalf("seed entry: %v", err)
+	}
+	// Built from pieces so this file does not itself carry a macro token.
+	text := "before " + "<SCRATCHPAD" + "_DATA id=\"" + seed.ID + "\" />" + " after"
+	t.Setenv("WACKYACP_FAKE_SCRATCHPAD_TEXT", text)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if _, err := d.Prompt(ctx, "", "join these", acp.TurnCallbacks{}); err != nil {
+		t.Fatalf("Prompt: %v", err)
+	}
+
+	items, _, _, err := agent.ListScratchpads(d.cfg.AgentFolder)
+	if err != nil {
+		t.Fatalf("ListScratchpads: %v", err)
+	}
+	var joined string
+	for _, it := range items {
+		if it.ID == seed.ID {
+			continue
+		}
+		got, err := agent.GetScratchpad(d.cfg.AgentFolder, it.ID, nil, nil)
+		if err != nil {
+			t.Fatalf("GetScratchpad: %v", err)
+		}
+		joined = got
+	}
+	if joined != "before JOINED-PART after" {
+		t.Fatalf("create_scratchpad tool did not join the entry: %q", joined)
+	}
 }
