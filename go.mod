@@ -4,7 +4,7 @@ go 1.26.6
 
 require (
 	github.com/anmitsu/go-shlex v0.0.0-20200514113438-38f4b401e2be
-	github.com/colinrgodsey/wackypub v0.0.0-20261229194729-77ee88677cf2
+	github.com/colinrgodsey/wackypub v0.0.0-20261229212542-a22034799823
 	google.golang.org/genai v1.74.0
 	google.golang.org/grpc v1.86.0
 )
