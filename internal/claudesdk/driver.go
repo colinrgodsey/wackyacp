@@ -275,12 +275,6 @@ func (d *Driver) doneSignal() chan struct{} {
 	return d.workerDone
 }
 
-func (d *Driver) readySignal() chan struct{} {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.ready
-}
-
 func (d *Driver) goneSignal() chan struct{} {
 	d.mu.Lock()
 	defer d.mu.Unlock()

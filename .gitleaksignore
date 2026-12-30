@@ -1,0 +1,3 @@
+# False positives: secret-shaped fixture values in redaction tests (tool_events_test.go, secretcure_test.go, workspace_test.go).
+# Fingerprints are commit-scoped; editing these lines re-flags them. No real secrets.
+0ab6911332d70d0286f831fbc3698601e0642210:internal/acp/tool_events_test.go:generic-api-key:38

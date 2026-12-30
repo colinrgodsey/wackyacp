@@ -2,6 +2,8 @@ module github.com/colinrgodsey/wackyacp
 
 go 1.26.6
 
+toolchain go1.26.12
+
 require (
 	github.com/anmitsu/go-shlex v0.0.0-20200514113438-38f4b401e2be
 	github.com/colinrgodsey/wackypub v0.0.0-20261229212542-a22034799823

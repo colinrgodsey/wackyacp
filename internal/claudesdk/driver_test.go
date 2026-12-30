@@ -188,7 +188,6 @@ func TestHelperFakeWorker(t *testing.T) {
 type spawnRecorder struct {
 	mu       sync.Mutex
 	ctx      context.Context
-	killed   int
 	scenario string
 }
 
@@ -196,12 +195,6 @@ func (r *spawnRecorder) set(ctx context.Context) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.ctx = ctx
-}
-
-func (r *spawnRecorder) spawnedContext() context.Context {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.ctx
 }
 
 // spawn binds the child to the context it is given, exactly as production does
